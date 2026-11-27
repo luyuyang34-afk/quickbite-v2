@@ -22,6 +22,9 @@ const ConfirmationPage = lazy(() =>
     default: module.ConfirmationPage,
   })),
 );
+const OrdersPage = lazy(() =>
+  import("@/pages/orders").then((module) => ({ default: module.OrdersPage })),
+);
 export default function App() {
   return (
     <Suspense
@@ -51,6 +54,14 @@ export default function App() {
             element={
               <ProtectedRoute>
                 <CartPage checkout key="checkout" />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="orders"
+            element={
+              <ProtectedRoute>
+                <OrdersPage />
               </ProtectedRoute>
             }
           />

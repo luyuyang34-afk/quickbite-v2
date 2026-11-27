@@ -5,6 +5,8 @@ export interface MenuItem {
   image_url?: string;
   description?: string;
   restaurant_id?: number;
+  /** Units left; 0 = sold out. */
+  stock?: number;
 }
 
 export interface Restaurant {
@@ -25,11 +27,28 @@ export interface CartItem {
   menu_item_image_url?: string;
   price: number;
   quantity?: number;
+  stock?: number;
 }
 
 export interface Cart {
   total_price: number;
   order_items: CartItem[];
+}
+
+export interface OrderLine {
+  menu_item_id?: number;
+  restaurant_id: number;
+  menu_item_name: string;
+  price: number;
+  quantity: number;
+}
+
+export interface Order {
+  id: number;
+  total_price: number;
+  status: string;
+  created_at: string;
+  lines: OrderLine[];
 }
 
 export interface Credentials {
@@ -52,5 +71,8 @@ export interface QuickBiteApi {
   logout(): Promise<void>;
   signup(input: SignupInput): Promise<void>;
   addItemToCart(menuId: number): Promise<void>;
-  checkout(): Promise<void>;
+  updateCartItem(menuItemId: number, quantity: number): Promise<void>;
+  /** The same idempotency key must be reused when retrying one checkout attempt. */
+  checkout(idempotencyKey: string): Promise<Order>;
+  getOrders(): Promise<Order[]>;
 }

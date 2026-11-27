@@ -1,6 +1,7 @@
 import {
   CircleHelp,
   Heart,
+  ReceiptText,
   Search,
   ShoppingBag,
   UserRound,
@@ -41,6 +42,7 @@ export function Brand() {
 
 function Navigation() {
   const { ids } = useFavorites();
+  const { isAuthenticated } = useSession();
   return (
     <nav aria-label="Main navigation" className="main-nav">
       <NavLink
@@ -64,6 +66,14 @@ function Navigation() {
           </span>
         )}
       </NavLink>
+      {isAuthenticated && (
+        <NavLink
+          to="/orders"
+          className={({ isActive }) => cn("nav-item", isActive && "active")}
+        >
+          <ReceiptText size={17} aria-hidden="true" /> Orders
+        </NavLink>
+      )}
     </nav>
   );
 }

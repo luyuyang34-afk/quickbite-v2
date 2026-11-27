@@ -1,5 +1,5 @@
 import { ApiError } from "./api-error";
-import type { Cart, MenuItem, QuickBiteApi, Restaurant } from "./types";
+import type { Cart, MenuItem, Order, QuickBiteApi, Restaurant } from "./types";
 
 export { ApiError } from "./api-error";
 
@@ -21,6 +21,21 @@ function csrfToken(): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** The backend answers errors as RFC 9457 problem JSON: {"status", "title", "detail"}. */
+async function problemDetail(response: Response): Promise<string | undefined> {
+  if (!(response.headers.get("content-type") || "").includes("json")) return undefined;
+  try {
+    const body: unknown = await response.json();
+    if (body && typeof body === "object" && "detail" in body) {
+      const detail = (body as { detail?: unknown }).detail;
+      if (typeof detail === "string" && detail.length < 300) return detail;
+    }
+  } catch {
+    /* Fall back to the generic message. */
+  }
+  return undefined;
 }
 
 function statusError(
@@ -102,6 +117,10 @@ async function request<T>(
         "The email or password is incorrect.",
         response.status,
       );
+    }
+    if ([400, 404, 409].includes(response.status)) {
+      const detail = await problemDetail(response);
+      if (detail) throw new ApiError(detail, response.status);
     }
     throw statusError(response.status, fallback, endpoint);
   }
@@ -211,14 +230,35 @@ export const api: QuickBiteApi = {
       false,
       "We could not add this item. Please try again.",
     ),
-  checkout: () =>
+  updateCartItem: (menuItemId, quantity) =>
     request<void>(
+      `/cart/items/${menuItemId}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ quantity }),
+      },
+      false,
+      "We could not update this item. Please try again.",
+    ),
+  checkout: (idempotencyKey) =>
+    request<Order>(
       "/cart/checkout",
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": idempotencyKey,
+        },
       },
-      false,
-      "We could not place your order. Check your cart before trying again.",
+      true,
+      "We could not place your order. Please try again.",
+    ),
+  getOrders: () =>
+    request<Order[]>(
+      "/orders",
+      { cache: "no-store" },
+      true,
+      "We could not load your orders. Please try again.",
     ),
 };

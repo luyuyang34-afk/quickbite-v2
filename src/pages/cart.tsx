@@ -1,41 +1,145 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, ArrowRight, Check, LoaderCircle } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  LoaderCircle,
+  Minus,
+  Plus,
+  Trash2,
+} from "lucide-react";
+import { toast } from "sonner";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyState, ErrorState } from "@/components/feedback";
-import { queryKeys, useCart, useCheckout } from "@/lib/queries";
+import {
+  queryKeys,
+  useCart,
+  useCheckout,
+  useUpdateCartItem,
+} from "@/lib/queries";
+import { ApiError } from "@/lib/api-error";
 import { useSession } from "@/lib/session";
 import { errorMessage, money } from "@/lib/presentation";
-import type { Cart } from "@/lib/types";
+import type { Cart, Order } from "@/lib/types";
+
+function QuantityControls({
+  menuItemId,
+  name,
+  quantity,
+  stock,
+}: {
+  menuItemId: number;
+  name: string;
+  quantity: number;
+  stock?: number;
+}) {
+  const update = useUpdateCartItem();
+  const change = (next: number) =>
+    update.mutate(
+      { menuItemId, quantity: next },
+      { onError: (error) => toast.error(errorMessage(error)) },
+    );
+  const atLimit = stock !== undefined && quantity >= stock;
+  return (
+    <div className="quantity-controls" aria-busy={update.isPending}>
+      <Button
+        size="icon-sm"
+        variant="outline"
+        aria-label={`Remove one ${name}`}
+        disabled={update.isPending}
+        onClick={() => change(quantity - 1)}
+      >
+        {quantity === 1 ? <Trash2 size={15} /> : <Minus size={15} />}
+      </Button>
+      <span aria-label={`Quantity ${quantity}`}>{quantity}</span>
+      <Button
+        size="icon-sm"
+        variant="outline"
+        aria-label={`Add one more ${name}`}
+        title={atLimit ? `Only ${stock} left` : undefined}
+        disabled={update.isPending || atLimit}
+        onClick={() => change(quantity + 1)}
+      >
+        <Plus size={15} />
+      </Button>
+    </div>
+  );
+}
 
 function CartLines({
   cart,
-  compact = false,
+  editable = false,
 }: {
   cart: Cart;
-  compact?: boolean;
+  editable?: boolean;
 }) {
   return (
-    <ul className={compact ? "cart-lines compact" : "cart-lines"}>
-      {cart.order_items.map((item, index) => (
-        <li key={item.order_item_id ?? `${item.menu_item_name}-${index}`}>
-          <span
-            className="cart-item-quantity"
-            aria-label={`Quantity ${item.quantity ?? 1}`}
-          >
-            {item.quantity ?? 1}
+    <ul className={editable ? "cart-lines" : "cart-lines compact"}>
+      {cart.order_items.map((item, index) => {
+        const quantity = item.quantity ?? 1;
+        return (
+          <li key={item.order_item_id ?? `${item.menu_item_name}-${index}`}>
+            {editable && item.menu_item_id !== undefined ? (
+              <QuantityControls
+                menuItemId={item.menu_item_id}
+                name={item.menu_item_name}
+                quantity={quantity}
+                stock={item.stock}
+              />
+            ) : (
+              <span
+                className="cart-item-quantity"
+                aria-label={`Quantity ${quantity}`}
+              >
+                {quantity}
+              </span>
+            )}
+            <div>
+              <h3>{item.menu_item_name}</h3>
+              {editable && item.stock !== undefined && item.stock < quantity && (
+                <p className="stock-warning">
+                  {item.stock === 0 ? "Sold out" : `Only ${item.stock} left`}
+                </p>
+              )}
+            </div>
+            <strong>{money(item.price * quantity)}</strong>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function OrderLines({ order }: { order: Order }) {
+  return (
+    <ul className="cart-lines compact">
+      {order.lines.map((line, index) => (
+        <li key={`${line.menu_item_id ?? line.menu_item_name}-${index}`}>
+          <span className="cart-item-quantity" aria-label={`Quantity ${line.quantity}`}>
+            {line.quantity}
           </span>
           <div>
-            <h3>{item.menu_item_name}</h3>
+            <h3>{line.menu_item_name}</h3>
           </div>
-          <strong>{money(item.price)}</strong>
+          <strong>{money(line.price * line.quantity)}</strong>
         </li>
       ))}
     </ul>
   );
 }
+
+export { OrderLines };
+
+/** A stable fingerprint of the cart; a new checkout attempt (new key) starts when it changes. */
+function cartSignature(cart?: Cart): string {
+  return (cart?.order_items ?? [])
+    .map((item) => `${item.menu_item_id}:${item.quantity ?? 1}`)
+    .join(",");
+}
+
 export function CartPage({ checkout = false }: { checkout?: boolean }) {
   const session = useSession();
   const cart = useCart(session.isAuthenticated && !session.isSigningOut);
@@ -43,13 +147,19 @@ export function CartPage({ checkout = false }: { checkout?: boolean }) {
   const client = useQueryClient();
   const navigate = useNavigate();
   const submitting = useRef(false);
+  // One idempotency key per checkout attempt. Retrying after a timeout or 5xx reuses it, so the
+  // server returns the original order instead of placing a second one.
+  const idempotencyKey = useRef<string | null>(null);
+  const signature = cartSignature(cart.data);
+  useEffect(() => {
+    idempotencyKey.current = null;
+  }, [signature]);
   const [submitError, setSubmitError] = useState("");
-  const [needsReview, setNeedsReview] = useState(false);
+  const [canRetry, setCanRetry] = useState(false);
   async function placeOrder() {
     if (
       !cart.data?.order_items.length ||
       submitting.current ||
-      needsReview ||
       session.isSigningOut
     )
       return;
@@ -59,22 +169,23 @@ export function CartPage({ checkout = false }: { checkout?: boolean }) {
         ?.sessionId === requestSessionId;
     submitting.current = true;
     setSubmitError("");
-    const receipt = structuredClone(cart.data);
+    idempotencyKey.current ??= crypto.randomUUID();
     try {
-      await order.mutateAsync();
+      const placed = await order.mutateAsync(idempotencyKey.current);
       if (!isCurrentSession()) return;
+      idempotencyKey.current = null;
       navigate("/order-confirmation", {
         replace: true,
-        state: {
-          receipt,
-          placedAt: new Date().toISOString(),
-          sessionId: requestSessionId,
-        },
+        state: { order: placed, sessionId: requestSessionId },
       });
     } catch (error) {
       if (!isCurrentSession()) return;
+      const outcomeUnknown =
+        !(error instanceof ApiError) || error.status === 0 || error.status >= 500;
+      // 4xx: the server rejected this attempt, so the next one gets a fresh key.
+      if (!outcomeUnknown) idempotencyKey.current = null;
+      setCanRetry(outcomeUnknown);
       setSubmitError(errorMessage(error));
-      setNeedsReview(true);
     } finally {
       submitting.current = false;
     }
@@ -148,10 +259,12 @@ export function CartPage({ checkout = false }: { checkout?: boolean }) {
               {count} {count === 1 ? "item" : "items"}
             </span>
           </div>
-          <CartLines cart={data} />
-          <p className="cart-support-note">
-            To change an item already in your cart, contact the restaurant.
-          </p>
+          <CartLines cart={data} editable={!checkout} />
+          {!checkout && (
+            <p className="cart-support-note">
+              Stock is confirmed when you place the order.
+            </p>
+          )}
         </section>
         <aside className="order-summary">
           <h2>Order summary</h2>
@@ -163,41 +276,40 @@ export function CartPage({ checkout = false }: { checkout?: boolean }) {
           {submitError && (
             <div role="alert" className="form-error">
               <p>{submitError}</p>
-              <p className="mt-2">
-                Your order may have been received. Review your cart before
-                trying again.
-              </p>
+              {canRetry ? (
+                <p className="mt-2">
+                  Trying again is safe: you will not be charged twice.
+                </p>
+              ) : (
+                <p className="mt-2">
+                  <Link to="/cart" className="underline">
+                    Review your cart
+                  </Link>{" "}
+                  and try again.
+                </p>
+              )}
             </div>
           )}
           {checkout ? (
-            needsReview ? (
-              <Button asChild size="lg" className="w-full">
-                <Link
-                  to="/cart"
-                  onClick={() => {
-                    void cart.refetch();
-                  }}
-                >
-                  Review cart <ArrowRight size={17} />
-                </Link>
-              </Button>
-            ) : (
-              <Button
-                size="lg"
-                className="w-full"
-                disabled={
-                  order.isPending || cart.isFetching || session.isSigningOut
-                }
-                onClick={() => {
-                  void placeOrder();
-                }}
-              >
-                {order.isPending && (
-                  <LoaderCircle className="animate-spin" size={17} />
-                )}{" "}
-                {order.isPending ? "Placing your order…" : "Place order"}
-              </Button>
-            )
+            <Button
+              size="lg"
+              className="w-full"
+              disabled={
+                order.isPending || cart.isFetching || session.isSigningOut
+              }
+              onClick={() => {
+                void placeOrder();
+              }}
+            >
+              {order.isPending && (
+                <LoaderCircle className="animate-spin" size={17} />
+              )}{" "}
+              {order.isPending
+                ? "Placing your order…"
+                : canRetry
+                  ? "Try again"
+                  : "Place order"}
+            </Button>
           ) : (
             <Button asChild size="lg" className="w-full">
               <Link to="/checkout">
@@ -220,12 +332,11 @@ export function ConfirmationPage() {
   const location = useLocation();
   const session = useSession();
   const state = location.state as {
-    receipt?: Cart;
-    placedAt?: string;
+    order?: Order;
     sessionId?: string;
   } | null;
   if (
-    !state?.receipt ||
+    !state?.order ||
     !session.sessionId ||
     state.sessionId !== session.sessionId
   )
@@ -233,44 +344,49 @@ export function ConfirmationPage() {
       <div className="page-content">
         <EmptyState
           title="Order confirmation unavailable"
-          description="Place an order to view its confirmation."
+          description="Your past orders are on the Orders page."
           action={
             <Button asChild>
-              <Link to="/">Browse restaurants</Link>
+              <Link to="/orders">View your orders</Link>
             </Button>
           }
         />
       </div>
     );
+  const placed = state.order;
   return (
     <div className="page-content confirmation-page">
       <div className="confirmation-mark">
         <Check size={24} />
       </div>
       <h1>Order confirmed!</h1>
-      <p>Your order has been submitted.</p>
+      <p>Order #{placed.id} has been placed.</p>
       <section className="receipt">
         <div className="cart-panel-heading">
           <h2>Order details</h2>
         </div>
-        <CartLines cart={state.receipt} compact />
+        <OrderLines order={placed} />
         <div className="summary-total">
           <span>Order total</span>
-          <strong>{money(state.receipt.total_price)}</strong>
+          <strong>{money(placed.total_price)}</strong>
         </div>
         <p className="receipt-note">
-          {state.placedAt &&
-            new Date(state.placedAt).toLocaleString(undefined, {
-              dateStyle: "medium",
-              timeStyle: "short",
-            })}
+          {new Date(placed.created_at).toLocaleString(undefined, {
+            dateStyle: "medium",
+            timeStyle: "short",
+          })}
         </p>
       </section>
-      <Button asChild size="lg">
-        <Link to="/">
-          Browse restaurants <ArrowRight size={17} />
-        </Link>
-      </Button>
+      <div className="flex flex-wrap justify-center gap-3">
+        <Button asChild size="lg" variant="outline">
+          <Link to="/orders">View your orders</Link>
+        </Button>
+        <Button asChild size="lg">
+          <Link to="/">
+            Browse restaurants <ArrowRight size={17} />
+          </Link>
+        </Button>
+      </div>
     </div>
   );
 }

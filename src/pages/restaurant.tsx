@@ -202,13 +202,26 @@ export function RestaurantPage() {
               <div className="menu-item-body">
                 <h3>{item.name}</h3>
                 {item.description && <p>{item.description}</p>}
+                {item.stock !== undefined && item.stock <= 5 && (
+                  <span
+                    className={
+                      item.stock === 0 ? "stock-badge sold-out" : "stock-badge"
+                    }
+                  >
+                    {item.stock === 0 ? "Sold out" : `Only ${item.stock} left`}
+                  </span>
+                )}
                 <div className="menu-item-bottom">
                   <strong>{money(item.price)}</strong>
                   <Button
                     size="icon"
                     className="add-button"
-                    aria-label={`Add ${item.name} to cart`}
-                    disabled={add.isPending || isSigningOut}
+                    aria-label={
+                      item.stock === 0
+                        ? `${item.name} is sold out`
+                        : `Add ${item.name} to cart`
+                    }
+                    disabled={add.isPending || isSigningOut || item.stock === 0}
                     onClick={() => {
                       void addItem(item);
                     }}
